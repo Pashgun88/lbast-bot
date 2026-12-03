@@ -1445,6 +1445,9 @@ async function doScenario(page) {
     page = await context.newPage();
   }
 
+  // Паша 03.12.2026: окно бота открывается свёрнутым. Клики, таймеры и скриншоты в свёрнутом окне работают (проверено).
+  try { const cdp = await page.context().newCDPSession(page); const { windowId } = await cdp.send('Browser.getWindowForTarget'); await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } }); await cdp.detach(); } catch (e) { console.log('Не удалось свернуть окно:', e.message); }
+
   while (true) {
     try {
       await page.goto('http://lbast.ru/location.php', {

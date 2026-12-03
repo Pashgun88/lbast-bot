@@ -8053,9 +8053,6 @@ function msUntilNextMisttownPrePosition() {
   return soonest === null ? null : soonest - now;
 }
 
-// Насколько близко должно быть событие, чтобы выводить окно браузера вперёд (bringToFront).
-const NIGHT_WAIT_ACTIVE_WINDOW_MS = 60 * 60 * 1000;
-
 // Запас после объявленного момента, по истечении которого дата считается заведомо прошедшей.
 const MISTTOWN_SECRET_STALE_MARGIN_MS = 2 * 60 * 1000;
 
@@ -10259,6 +10256,9 @@ async function launchBrowserAndPage() {
     page = await context.newPage();
   }
 
+  // Паша 03.12.2026: окно бота открывается свёрнутым. Клики, таймеры и скриншоты в свёрнутом окне работают (проверено).
+  try { const cdp = await page.context().newCDPSession(page); const { windowId } = await cdp.send('Browser.getWindowForTarget'); await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } }); await cdp.detach(); } catch (e) { console.log('Не удалось свернуть окно:', e.message); }
+
   while (true) {
     try {
       await page.goto('http://lbast.ru/location.php', {
@@ -10298,13 +10298,7 @@ async function returnToLocationPage(page) {
           continue;
         }
 
-        // Окно браузера выводим вперёд, только когда событие близко и нам вот-вот придётся
-        // кликать. Раньше оно выпрыгивало поверх всего на каждом пульсе, то есть каждые 15-20
-        // минут, хотя до ближайшего события могли быть сутки.
-        const untilPreNow = msUntilNextMisttownPrePosition();
-        if (untilPreNow !== null && untilPreNow <= NIGHT_WAIT_ACTIVE_WINDOW_MS) {
-          await page.bringToFront().catch(() => {});
-        }
+        // bringToFront убран 03.12.2026: он разворачивает свёрнутое окно, а Паша держит окна свёрнутыми.
 
         await runMisttownSecretEventIfDue(page);
         scheduleMisttownSecretWakeupIfSoon();
@@ -10376,7 +10370,6 @@ async function returnToLocationPage(page) {
       console.log('==============================');
       console.log('New cycle:', new Date().toLocaleString());
 
-      await page.bringToFront();
       await pause(page, 1000, 2000);
 
       await handleUnreadMailIfAny(page);
