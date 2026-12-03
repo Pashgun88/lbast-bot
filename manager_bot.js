@@ -249,13 +249,10 @@ const ALLOWED_CHAT_ID = String(process.env.TELEGRAM_CHAT_ID || '');
 const LOG_ENABLED = String(process.env.BOT_LOG_ENABLED || '1') !== '0';
 const LOG_DIR = String(process.env.BOT_LOG_DIR || path.join(__dirname, 'logs'));
 
-if (!BOT_TOKEN) {
-  throw new Error('Не найден TELEGRAM_BOT_TOKEN в .env');
-}
-
-if (!ALLOWED_CHAT_ID) {
-  throw new Error('Не найден TELEGRAM_CHAT_ID в .env');
-}
+// Консольный режим -- для игрока без Telegram: в .env нет токена/чата. Оповещения печатаются в это
+// же окно (и пишутся в лог), управление -- клавишами P/S/Q (см. startConsoleControls), сценарий
+// стартует сразу. Автоперерыв 17-18ч / 6ч работает так же, как с Telegram.
+const CONSOLE_MODE = !BOT_TOKEN || !ALLOWED_CHAT_ID;
 
 const API_BASE = `https://api.telegram.org/bot${BOT_TOKEN}`;
 
@@ -280,7 +277,7 @@ const KEYBOARD = {
     ['Квесты + Янтарь', 'Янтарная гора'],
     ['Запустить сейчас', 'Статус', 'Стоп'],
     ['Пауза', 'Продолжить'],
-    ['Старт 6ч'],
+    ['Старт 6ч', 'Водка'],
   ],
   resize_keyboard: true,
 };
@@ -331,6 +328,10 @@ const AUTO_BREAK_DURATION_MAX_H = 6.6;
 let autoBreakTimerId = null;
 let autoBreakRestartAt = null;
 let isAutoBreakStop = false;
+// Кнопка «Водка» (27.11.2026): сценарий гасится ради разового поручения и потом поднимается снова.
+// Эта метка глушит сообщение «Сценарий прерван» -- остановили мы сами и ненадолго.
+let isErrandStop = false;
+let errandRunning = false;
 
 function randomHoursMs(minH, maxH) {
   const h = minH + Math.random() * (maxH - minH);
@@ -564,7 +565,17 @@ function tgRequest(method, payload = {}) {
   });
 }
 
+function consoleNotify(text) {
+  const time = new Date().toLocaleTimeString('ru-RU', { hour12: false });
+  const body = String(text || '').split(/\r?\n/).map((l) => `  ${l}`).join('\n');
+  console.log(`\n===== ${time} =====\n${body}\n`);
+}
+
 async function sendMessage(chatId, text) {
+  if (CONSOLE_MODE) {
+    consoleNotify(text);
+    return null;
+  }
   return tgRequest('sendMessage', {
     chat_id: String(chatId),
     text,
@@ -662,6 +673,10 @@ function tgSendPhoto(chatId, photoPath, caption = '') {
 }
 
 async function sendPhotoToAllowedChat(photoPath, caption = '') {
+  if (CONSOLE_MODE) {
+    consoleNotify(`${caption || 'Скриншот'}${photoPath ? `\n(скрин: ${photoPath})` : ''}`);
+    return;
+  }
   try {
     await tgSendPhoto(ALLOWED_CHAT_ID, photoPath, caption);
   } catch (error) {
@@ -867,6 +882,11 @@ async function runSelectedScript(reason = 'вручную', extraEnv = {}) {
     return;
   }
 
+  if (errandRunning) {
+    await sendToAllowedChat('Идёт поручение (Водка) -- сценарий запущу сам, когда оно кончится.');
+    return;
+  }
+
   isRunning = true;
   // Флаг паузы переживает перезапуск процесса: если он всё ещё стоит (сценарий подняли после
   // автоперерыва, пока пауза не снята), запустившийся сценарий сразу встанет -- статус это
@@ -949,6 +969,15 @@ async function runSelectedScript(reason = 'вручную', extraEnv = {}) {
     isRunning = false;
     lastRunFinishedAt = new Date();
 
+    if (isErrandStop) {
+      isErrandStop = false;
+      clearAutoBreakTimer();
+      lastRunResult = `Остановлен ради поручения: ${selectedScriptName}`;
+      closeRunLogStream(`code=${code}, signal=${signal || ''}, errand`);
+      currentProcess = null;
+      return;
+    }
+
     const wasAutoBreak = isAutoBreakStop;
     isAutoBreakStop = false;
 
@@ -980,6 +1009,13 @@ async function runSelectedScript(reason = 'вручную', extraEnv = {}) {
         `Время: ${formatDate(lastRunFinishedAt)}\n\n` +
         `Фрагмент:\n${fragment}`
       );
+      // Без Telegram перезапустить кнопкой некому -- поднимаем сами через пару минут.
+      if (CONSOLE_MODE && !autoBreakTimerId) {
+        consoleNotify('Перезапущу сценарий через 2 минуты (или нажмите P сейчас).');
+        setTimeout(() => {
+          if (!isRunning && !isPauseFlagSet()) runSelectedScript('перезапуск после ошибки').catch(() => {});
+        }, 2 * 60 * 1000);
+      }
     }
 
     closeRunLogStream(`code=${code}, signal=${signal || ''}`);
@@ -1020,6 +1056,102 @@ function scheduleDelayedStart() {
 
 function isPauseFlagSet() {
   try { return fs.existsSync(PAUSE_FLAG_PATH); } catch (e) { return false; }
+}
+
+// «Водка»: театр в Столице работает 13:00-13:20 и 19:00-19:20 (Паша, 27.11.2026). Дорога до него
+// ~3 минуты, поэтому поручение стартует за 5 минут до открытия, а guides/vodka_run.js у театра
+// дожидается окна сам. Кнопка в окне -- запуск сразу; вне окна -- запуск по таймеру к ближайшему.
+// Повторное нажатие, пока ждём таймер, его отменяет.
+const VODKA_WINDOWS_MIN = [13 * 60, 19 * 60];
+const VODKA_WINDOW_LEN_MIN = 20;
+const VODKA_LEAD_MIN = 5;
+let vodkaTimerId = null;
+let vodkaPlannedAt = null;
+
+async function handleVodkaButton() {
+  if (vodkaTimerId) {
+    clearTimeout(vodkaTimerId);
+    vodkaTimerId = null;
+    await sendToAllowedChat(`Водка: запуск на ${formatDate(vodkaPlannedAt)} отменён.`);
+    vodkaPlannedAt = null;
+    return;
+  }
+  const now = new Date();
+  const m = now.getHours() * 60 + now.getMinutes();
+  // Открыто сейчас (или откроется меньше чем через VODKA_LEAD_MIN) -- идём сразу.
+  const openSoon = VODKA_WINDOWS_MIN.some((a) => m >= a - VODKA_LEAD_MIN && m < a + VODKA_WINDOW_LEN_MIN - 2);
+  if (openSoon) {
+    runErrand('Водка', 'guides/vodka_run.js').catch(() => {});
+    return;
+  }
+  const starts = VODKA_WINDOWS_MIN.map((a) => {
+    const d = new Date(now);
+    d.setHours(Math.floor(a / 60), a % 60 - VODKA_LEAD_MIN, 0, 0);
+    if (d <= now) d.setDate(d.getDate() + 1);
+    return d;
+  }).sort((x, y) => x - y);
+  vodkaPlannedAt = starts[0];
+  vodkaTimerId = setTimeout(() => {
+    vodkaTimerId = null;
+    vodkaPlannedAt = null;
+    runErrand('Водка', 'guides/vodka_run.js').catch(() => {});
+  }, vodkaPlannedAt - now);
+  await sendToAllowedChat(`Водка: театр сейчас закрыт (13:00-13:20, 19:00-19:20). Пойду в ${formatDate(vodkaPlannedAt)}. Нажмите «Водка» ещё раз, чтобы отменить.`);
+}
+
+// Разовое поручение отдельным скриптом (кнопка «Водка»). Профиль Chrome у сценария и поручения
+// один, поэтому: гасим сценарий (если шёл), проходим маршрут, поднимаем сценарий обратно. Пауза
+// (pause.flag) не снимается: если сценарий стоял на паузе, после поручения он встанет на неё же.
+async function runErrand(label, scriptRel) {
+  if (errandRunning) {
+    await sendToAllowedChat(`${label}: уже идёт, жду конца.`);
+    return;
+  }
+  errandRunning = true;
+  const resume = Boolean(isRunning && selectedScriptPath);
+  try {
+    if (currentProcess && isRunning) {
+      isErrandStop = true;
+      killScriptTree(currentProcess);
+      for (let i = 0; i < 60 && isRunning; i++) await new Promise((r) => setTimeout(r, 500));
+    }
+    for (const pid of findScenarioProcesses()) {
+      try { execSync(`taskkill /PID ${pid} /T /F`, { stdio: 'ignore' }); } catch (e) { /* уже нет */ }
+    }
+    await sendToAllowedChat(`${label}: иду${resume ? ` (сценарий ${selectedScriptName} остановил, потом запущу снова)` : ''}.`);
+
+    const out = [];
+    const code = await new Promise((resolve) => {
+      const p = spawn('node', [path.resolve(__dirname, scriptRel)], {
+        cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'], shell: false, env: process.env,
+      });
+      const onData = (d) => {
+        for (const line of d.toString().split(/\r?\n/)) {
+          if (!line.trim()) continue;
+          console.log(`[${label}] ${line}`);
+          out.push(line);
+          if (out.length > 400) out.shift();
+        }
+      };
+      p.stdout.on('data', onData);
+      p.stderr.on('data', onData);
+      p.on('close', (c) => resolve(c));
+      p.on('error', (e) => { out.push(`spawn error: ${e.message}`); resolve(-1); });
+    });
+
+    if (code === 0) {
+      const res = out.filter((l) => /RESULT/.test(l)).slice(-1)[0] || out.slice(-3).join('\n');
+      await sendToAllowedChat(`${label}: готово. ${res.replace(/^.*RESULT\s*/, '')}`);
+    } else {
+      const why = out.filter((l) => /НЕ НАЙДЕН|НЕОДНОЗНАЧН|остановка|RESULT|FAILED|ПРОИГРАН/i.test(l)).slice(-5).join('\n');
+      await sendToAllowedChat(`${label}: не дошёл (код ${code}).\n${why}\n\n${out.slice(-12).join('\n')}`.slice(0, 3500));
+    }
+  } catch (e) {
+    await sendToAllowedChat(`${label}: ошибка менеджера: ${e.message}`);
+  } finally {
+    errandRunning = false;
+  }
+  if (resume) await runSelectedScript(`после поручения «${label}»`);
 }
 
 async function pauseScenario() {
@@ -1091,8 +1223,36 @@ async function stopEverything() {
   if (currentProcess && isRunning) {
     killScriptTree(currentProcess);
     await sendToAllowedChat('Скрипт остановлен вручную.');
+    return;
+  }
+
+  // 13.11.2026: менеджер ответил «нет запуска», а сценарий шёл -- его учёт сбился, пока работали
+  // две копии менеджера. «Стоп» должен останавливать то, что реально бежит, а не то, что менеджер
+  // помнит: ищем процессы сценариев из этой папки по командной строке и гасим их деревом (с Chrome).
+  const orphans = findScenarioProcesses();
+  if (orphans.length) {
+    for (const pid of orphans) {
+      try { execSync(`taskkill /PID ${pid} /T /F`, { stdio: 'ignore' }); } catch (e) { /* уже завершился */ }
+    }
+    await sendToAllowedChat(`Менеджер не числил запуск за собой, но сценарий работал (PID ${orphans.join(', ')}). Остановил.`);
   } else {
     await sendToAllowedChat('Нет активного запуска. Параметры сброшены.');
+  }
+}
+
+// PID-ы node-процессов, исполняющих сценарии из SCRIPTS этой папки (кроме своего дочернего учёта).
+function findScenarioProcesses() {
+  if (process.platform !== 'win32') return [];
+  const files = [...new Set(Object.values(SCRIPTS).map((s) => path.basename(s.path)))];
+  const like = files.map((f) => `$_.CommandLine -like '*${f}*'`).join(' -or ');
+  // Без двойных кавычек внутри: команда идёт через cmd.exe, вложенные кавычки ломают запрос WMI.
+  const ps = `Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'node.exe' -and (${like}) } | ForEach-Object { $_.ProcessId }`;
+  try {
+    const out = execSync(`powershell -NoProfile -Command "${ps}"`, { encoding: 'utf8', timeout: 30000 });
+    return out.split(/\r?\n/).map((s) => Number(s.trim())).filter((n) => n > 0 && n !== process.pid);
+  } catch (e) {
+    console.error('findScenarioProcesses:', e.message);
+    return [];
   }
 }
 
@@ -1141,6 +1301,11 @@ async function handleText(chatId, text) {
 
   if (trimmed === 'Стоп') {
     await stopEverything();
+    return;
+  }
+
+  if (trimmed === 'Водка') {
+    await handleVodkaButton();
     return;
   }
 
@@ -1231,8 +1396,90 @@ async function pollLoop() {
   }
 }
 
+// Управление клавишами в окне консоли (режим без Telegram). Русская раскладка -- те же клавиши:
+// P=З, S=Ы, Q=Й. Выход -- Q дважды подряд, чтобы случайное нажатие не погасило бота.
+const CONSOLE_KEYS = { p: 'pause', 'з': 'pause', s: 'status', 'ы': 'status', q: 'quit', 'й': 'quit' };
+let quitArmedUntil = 0;
+
+function printConsoleHelp() {
+  console.log(
+    '\nУправление: P -- пауза / продолжить, S -- статус, Q дважды -- остановить и выйти.\n' +
+    'Окно браузера не закрывайте (свернуть можно). Закрыть это окно = остановить бота.\n'
+  );
+}
+
+async function handleConsoleKey(action) {
+  if (action === 'pause') {
+    // Работает -> пауза; на паузе или остановлен (ошибка, Стоп) -> продолжить/запустить.
+    if (isRunning && !isPauseFlagSet()) await pauseScenario();
+    else await resumeScenario();
+    return;
+  }
+  if (action === 'status') {
+    consoleNotify(getStatusText());
+    printConsoleHelp();
+    return;
+  }
+  if (action === 'quit') {
+    if (Date.now() > quitArmedUntil) {
+      quitArmedUntil = Date.now() + 5000;
+      console.log('\nНажмите Q ещё раз в течение 5 секунд, чтобы остановить бота и выйти.\n');
+      return;
+    }
+    console.log('\nОстанавливаю бота...');
+    await stopEverything();
+    process.exit(0);
+  }
+}
+
+function startConsoleControls() {
+  if (!process.stdin.isTTY) {
+    console.log('Окно без клавиатурного ввода -- управление клавишами недоступно.');
+    return;
+  }
+  process.stdin.setRawMode(true);
+  process.stdin.setEncoding('utf8');
+  process.stdin.resume();
+  let busy = false;
+  process.stdin.on('data', async (key) => {
+    if (key === '\u0003') { // Ctrl+C в raw-режиме не превращается в SIGINT сам
+      process.emit('SIGINT');
+      return;
+    }
+    const action = CONSOLE_KEYS[String(key).toLowerCase()];
+    if (!action || busy) return;
+    busy = true;
+    try { await handleConsoleKey(action); } catch (e) { console.error('Ошибка команды:', e.message); }
+    finally { busy = false; }
+  });
+  printConsoleHelp();
+}
+
 async function main() {
   console.log('manager_bot.js started');
+
+  if (CONSOLE_MODE) {
+    console.log('Telegram не настроен (.env без TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID) -- работаю в окне консоли.');
+    // Без ника сценарий молча считает себя Tsunami и не видит своё HP в бою -- не запускаемся.
+    if (!String(process.env.PLAYER_NICK || '').trim()) {
+      console.error('В .env не указан PLAYER_NICK -- впишите ник персонажа (как в игре) и запустите снова.');
+      return;
+    }
+    console.log(`Персонаж: ${String(process.env.PLAYER_NICK).trim()}`);
+    // Кнопок выбора сценария нет -- сценарий берём из AUTOSTART_FARM, по умолчанию Квесты + Блейки.
+    const farm = String(process.env.AUTOSTART_FARM || '').trim() || 'blake';
+    const name = Object.keys(SCRIPTS).find((k) => (SCRIPTS[k].env || {}).FARM_TARGET === farm);
+    if (!name) {
+      console.error(`AUTOSTART_FARM=${farm}: такого сценария нет (есть blake, goblins, yantar).`);
+      return;
+    }
+    selectedScriptName = name;
+    selectedScriptPath = SCRIPTS[name].path;
+    selectedScriptEnv = SCRIPTS[name].env || {};
+    startConsoleControls();
+    await runSelectedScript('запуск из окна консоли');
+    return;
+  }
 
   try {
     await tgRequest('deleteWebhook', { drop_pending_updates: true });
@@ -1244,6 +1491,25 @@ async function main() {
   pollLoop().catch((error) => {
     console.error('fatal_polling_error:', error.message);
   });
+
+  // Автостарт после перезагрузки Windows (задача планировщика lbast-tsunami-manager при входе):
+  // Windows Update раз в месяц перезагружает комп ночью, и без этого бот стоял до утра, пока
+  // сценарий не выберут кнопкой. AUTOSTART_FARM -- FARM_TARGET сценария латиницей (blake,
+  // goblins, yantar), чтобы .bat не возился с кириллицей.
+  const autoFarm = String(process.env.AUTOSTART_FARM || '').trim();
+  const autoName = autoFarm
+    ? (Object.keys(SCRIPTS).find((k) => (SCRIPTS[k].env || {}).FARM_TARGET === autoFarm) || `FARM_TARGET=${autoFarm}`)
+    : '';
+  if (autoName) {
+    if (Object.prototype.hasOwnProperty.call(SCRIPTS, autoName)) {
+      selectedScriptName = autoName;
+      selectedScriptPath = SCRIPTS[autoName].path;
+      selectedScriptEnv = SCRIPTS[autoName].env || {};
+      await runSelectedScript('автостарт после входа в Windows');
+    } else {
+      console.error(`AUTOSTART_FARM: нет сценария для "${autoName}"`);
+    }
+  }
 }
 
 process.on('SIGINT', () => {

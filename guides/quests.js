@@ -92,6 +92,44 @@ const GUIDE_QUESTS = [
     minReserveMinutes: 20,
     minHp: 2400,
   },
+  {
+    // Гайд kate2008 (zhg_web.php?st_id=208108), 4 дня. Многоразовый, с 4 ур. Разведка 17.11.2026:
+    // вход в сцену -- «Береговая линия» у Маяка, подробности в шапке piratsky_reid1_d1.steps.
+    name: 'Пиратский рейд, ч.1',
+    // Один файл: «дни» гайда оказались этапами с таймером ~30 мин (вживую 17.11.2026), а не сутками.
+    files: ['piratsky_reid1.steps'],
+    // В меню Q не показывается (17.11.2026 его там не было при «Все квесты» без отката).
+    inQMenu: false,
+    // Откат по каталогу после прохождения 17.11.2026: «через 239 дн.».
+    periodDays: 240,
+  },
+  {
+    // Гайд kate2008 (zhg_web.php?st_id=208167). Многоразовый, с 6 ур., открывается после ч.1.
+    // Пройден вживую 17.11.2026 целиком, одним заходом за ~1 ч 10 мин (паузы -- только на лечение
+    // перед боями): 9 боёв, 1575 дин. Подробности и урон противников -- в шапке .steps.
+    name: 'Пиратский рейд, ч.2',
+    files: ['piratsky_reid2.steps'],
+    inQMenu: false,
+    // Откат по каталогу после прохождения 17.11.2026: «через 239 дн.».
+    periodDays: 240,
+    minReserveMinutes: 15,
+    minHp: 2600,
+  },
+  {
+    // Гайда нет -- записан вживую 17-18.11.2026. С 8 ур., открывается после ч.2. Старт -- письмо в форте
+    // «Жженый лист», дальше порт Девтауна. Ловушка: поединок с орком Драгом нужно брать на себя
+    // («Я заменю Саргосу»), иначе «Задание провалено» и 20 минут ожидания. Подробности в .steps.
+    // Награда: 1050 дин, три тотема, Эликсир усидчивости Марсиуса, Эликсир исцеления.
+    name: 'Пиратский рейд, ч.3',
+    files: ['piratsky_reid3.steps'],
+    inQMenu: false,
+    periodDays: 240,
+    minReserveMinutes: 15,
+    minHp: 2600,
+    // Дни 1-4: по 1-4 боя (пираты, медведи, солдат); 20-минутные запреты между боями раннер пережидает вне сцены.
+    minReserveMinutes: 15,
+    minHp: 2400,
+  },
 ];
 
 function loadState() {
@@ -209,6 +247,17 @@ async function runGuideQuestIfDue(page, q, deps = {}) {
       return false;
     }
 
+    if (r.status === 'rest') {
+      // Игра запретила продолжать квест N минут после боя -- приходим, когда запрет кончится.
+      qs.part = p;
+      qs.notBefore = Date.now() + ((r.minutes || 20) + 1) * 60000;
+      delete qs.lastStop;
+      st[q.name] = qs;
+      saveState(st);
+      console.log(`${q.name}: запрет после боя -- вернусь через ${(r.minutes || 20) + 1} мин.`);
+      return true;
+    }
+
     if (r.status === 'other_mission') {
       // Сначала пробуем освободить слот: если сами мы ничего не ведём, висящее задание чужое или
       // брошенное, и его можно снять в анкете (Паша, 06.10.2026). Тогда в следующем проходе
@@ -315,7 +364,18 @@ async function runGuideQuestsIfDue(page, deps = {}) {
 // не доигран (сцена квеста живёт на локации и её нельзя бросать надолго).
 function hasGuideQuestInProgress(exceptName = null) {
   const st = loadState();
-  return GUIDE_QUESTS.some((q) => q.name !== exceptName && st[q.name] && st[q.name].part !== undefined);
+  const now = Date.now();
+  return GUIDE_QUESTS.some((q) => {
+    const qs = st[q.name];
+    if (q.name === exceptName || !qs || qs.part === undefined) return false;
+    // Цепочка ждёт -- следующего календарного дня или конца запрета игры («перевести дух», «приходите
+    // завтра»). Сцену в это время держать не нужно, и ферму она блокировать не должна: 17.11.2026
+    // пиратский рейд -- это 4-5 дней подряд, и без этого Цунами все эти дни не уезжал бы на Блейка.
+    if (qs.notBefore && now < qs.notBefore) return false;
+    if (q.partsOnSeparateDays && qs.partDoneAt
+      && new Date(qs.partDoneAt).toDateString() === new Date(now).toDateString()) return false;
+    return true;
+  });
 }
 
-module.exports = { runGuideQuestsIfDue, hasGuideQuestInProgress, GUIDE_QUESTS, STATE_FILE };
+module.exports = { runGuideQuestsIfDue, runGuideQuestIfDue, hasGuideQuestInProgress, GUIDE_QUESTS, STATE_FILE };

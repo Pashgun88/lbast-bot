@@ -34,6 +34,31 @@ async function clickInfoForQuest(page, questName) {
     return null;
   }, questName).catch(() => null);
 
+  if (href) {
+    await goto(page, href);
+    return true;
+  }
+  return clickCatalogCard(page, questName);
+}
+
+// Запасной путь, как у основного бота: квеста нет на доске (17.11.2026 «Пиратский рейд, ч.1» на
+// доске не показывается), тогда открываем каталог «Все квесты» и жмём ссылку-уровень «[с N ур.]»
+// сразу за названием. Карточка оттуда тоже даёт «К месту выполнения».
+async function clickCatalogCard(page, questName) {
+  await goto(page, 'pers.php?mod=questinfo');
+  const href = await page.evaluate((want) => {
+    for (const a of document.querySelectorAll('a')) {
+      let prev = a.previousSibling;
+      let txt = '';
+      while (prev && txt.length < 200) {
+        txt = (prev.textContent || '') + txt;
+        if (prev.nodeName === 'BR' || /\n|•/.test(prev.textContent || '')) break;
+        prev = prev.previousSibling;
+      }
+      if (txt.replace(/\{[^}]*\}/g, '').replace(/\[\s*$/, '').trim().endsWith(want)) return a.getAttribute('href');
+    }
+    return null;
+  }, questName).catch(() => null);
   if (!href) return false;
   await goto(page, href);
   return true;

@@ -35,3 +35,6 @@ test-clone/
 # Временные выгрузки чужих веток при сверке
 qs_tmp.js
 guides/fish_restaurant_run.json
+
+# Архив для передачи бота (tools/make_share_zip.ps1)
+dist/

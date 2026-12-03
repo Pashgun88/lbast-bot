@@ -32,8 +32,11 @@ setupWindowsConsoleUtf8();
 
 let lastHandledMailSignature = '';
 const ENABLE_PVP_ALERTS = true;
-const SELF_NICK = 'tsunami';
-const SELF_NICK_RE = new RegExp(`\\b${SELF_NICK}\\b`, 'i');
+// Ник персонажа -- из .env (PLAYER_NICK), по умолчанию Tsunami. Ник может быть кириллицей, а \b в JS
+// понимает только латиницу, поэтому границы слова -- через Unicode-просмотры.
+const SELF_NICK = (String(process.env.PLAYER_NICK || '').trim() || 'Tsunami').toLowerCase();
+const SELF_NICK_ESC = SELF_NICK.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const SELF_NICK_RE = new RegExp(`(?<![\\p{L}\\p{N}_])${SELF_NICK_ESC}(?![\\p{L}\\p{N}_])`, 'iu');
 const PAUSE_SPEED_FACTOR = 0.5;
 let nextCycleDelayOverrideMs = null;
 
@@ -643,7 +646,7 @@ async function notifyIfPvpDetected(page, sourceLabel) {
 }
 
 const ATTACK_LINE_RE = new RegExp(
-  `\\b([A-Za-z_][A-Za-z0-9_]*)\\b[^\\n]{0,80}?использует\\s+грамоту[\\s\\S]{0,40}?на\\s+${SELF_NICK}`,
+  `\\b([A-Za-z_][A-Za-z0-9_]*)\\b[^\\n]{0,80}?использует\\s+грамоту[\\s\\S]{0,40}?на\\s+${SELF_NICK_ESC}`,
   'i',
 );
 const ATTACK_BUTTON_TEXTS = ['В бой!', 'в бой!', 'В бой', 'в бой'];

@@ -70,8 +70,12 @@ function appendDebugSnapshot(tag, { label = '', url = '', text = '' } = {}) {
 
 let lastHandledMailSignature = '';
 const ENABLE_PVP_ALERTS = true;
-const SELF_NICK = 'tsunami';
-const SELF_NICK_RE = new RegExp(`\\b${SELF_NICK}\\b`, 'i');
+// Ник персонажа -- из .env (PLAYER_NICK), по умолчанию Tsunami. Ник может быть кириллицей, а \b в JS
+// понимает только латиницу, поэтому границы слова -- через Unicode-просмотры.
+const PLAYER_NICK_CFG = String(process.env.PLAYER_NICK || '').trim() || 'Tsunami';
+const SELF_NICK = PLAYER_NICK_CFG.toLowerCase();
+const SELF_NICK_ESC = SELF_NICK.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const SELF_NICK_RE = new RegExp(`(?<![\\p{L}\\p{N}_])${SELF_NICK_ESC}(?![\\p{L}\\p{N}_])`, 'iu');
 const PAUSE_SPEED_FACTOR = 0.5;
 
 let nextCycleDelayOverrideMs = null;
@@ -2532,7 +2536,7 @@ async function playHerbBoard(page) {
 // поэтому не проверяем его конкретно -- как и в травах, судим об успехе по тому, что сетка
 // пропала со страницы).
 async function playSapperBoardOnce(page) {
-  for (let round = 0; round < HERB_BOARD_MAX_ROUNDS; round++) {
+  for (let round = 0; round < 40; round++) {
     const text = await getBodyText(page);
 
     // В «Жертвоприношении» шип пишется иначе, чем в травах: «Вы больно укололи руку.» (10.10.2026).
@@ -2541,10 +2545,19 @@ async function playSapperBoardOnce(page) {
     if (/укололись о ядовитый шип|больно\s+укололи/i.test(text)) {
       return { outcome: 'thorn' };
     }
+    // 30.11.2026, Паша: «сапёр неудачный считает удачным». Второй вид провала - без потери HP:
+    // «Хорошая реакция позволяет начать вам заново.», ссылок-клеток уже нет и
+    // одна кнопка «Далее». Ссылок нет -> раньше это читалось как «сетка пропала = успех», и день 1
+    // записывался пройденным без кинжала (28.11 у Цунами и у Айка), а часть 2 потом падала всю ночь.
+    // Только по тексту: «#» на доске бывает и при успехе (так отмечена найденная вещь).
+    if (/Хорошая реакция|начать\s+(?:вам\s+)?заново/i.test(text)) {
+      return { outcome: 'restart' };
+    }
 
     const board = await parseMinerBoard(page);
 
     if (!board.hasGrid || !board.cells.some((c) => c.kl !== null)) {
+      console.log(`Сапёр: сетка закрылась без шипа -- считаю, что достали. Текст: ${text.replace(/\s+/g, ' ').slice(-300)}`);
       return { outcome: 'done', text };
     }
 
@@ -2576,6 +2589,18 @@ async function solveSapperUntilDone(page, { maxAttempts = 6, label = 'Сапёр
 
     if (result.outcome === 'done') {
       return true;
+    }
+
+    if (result.outcome === 'restart') {
+      // HP не тронуто, ждать нечего: «Далее» сразу даёт новую доску.
+      console.log(`${label}: шип, но «хорошая реакция» -- начинаю заново (попытка ${attempt}/${maxAttempts})`);
+      const again = await clickByTexts(page, ['Далее', 'далее'], `${label}: заново после шипа`);
+      if (!again) {
+        console.log(`${label}: нет «Далее» после «хорошей реакции»`);
+        return false;
+      }
+      await pause(page, 800, 1600);
+      continue;
     }
 
     if (result.outcome === 'thorn') {
@@ -4485,7 +4510,7 @@ async function notifyIfPvpDetected(page, sourceLabel) {
 }
 
 const ATTACK_LINE_RE = new RegExp(
-  `\\b([A-Za-z_][A-Za-z0-9_]*)\\b[^\\n]{0,80}?использует\\s+грамоту[\\s\\S]{0,40}?на\\s+${SELF_NICK}`,
+  `\\b([A-Za-z_][A-Za-z0-9_]*)\\b[^\\n]{0,80}?использует\\s+грамоту[\\s\\S]{0,40}?на\\s+${SELF_NICK_ESC}`,
   'i',
 );
 const ATTACK_BUTTON_TEXTS = ['В бой!', 'в бой!', 'В бой', 'в бой'];
@@ -4747,7 +4772,7 @@ async function clickTextLabelByRegex(page, re) {
 
 function getFightSelfNick(text) {
   const m = String(text || '').match(/^\s*(\S+)\s+\[\d+\]\s+\(-?\d+\/\d+\)/m);
-  return m ? m[1] : 'Tsunami';
+  return m ? m[1] : PLAYER_NICK_CFG;
 }
 
 // Строки лога боя про применение предмета нами: { ok, fail } -- сколько удачных и неудачных.
@@ -4839,6 +4864,61 @@ async function runPvpOpeningItems(page) {
   }
 }
 
+// Таймер хода в шапке боя: "Обновить (44) Письма Чат 76 сек." -- в скобках сколько ОСТАЛОСЬ,
+// "N сек." -- сколько прошло, в сумме 120 (через секунду было "(43) ... 77 сек.", 30.10.2026).
+const PVP_TURN_SECONDS = 120;
+
+function readTurnSecondsLeft(text) {
+  const left = String(text || '').match(/Обновить\s*\((\d+)\)/);
+  if (left) return Number(left[1]);
+  const passed = String(text || '').match(/(\d+)\s*сек\./);
+  if (passed) return Math.max(0, PVP_TURN_SECONDS - Number(passed[1]));
+  return null;
+}
+
+// Паша, 04.11.2026: "жми ударить только когда тайм удара подходит к концу". Ждём, пока до конца
+// хода останется 8-15 секунд (случайно на каждый ход), и только тогда ходим. Возвращает:
+// 'act' -- пора ходить, 'done' -- бой кончился, 'notimer' -- таймера на экране нет (ходим сразу).
+async function waitTurnNearEnd(page, doneRe) {
+  const threshold = randInt(8, 15);
+  let loggedLeft = null;
+  let firstAt = 0;
+  let prevShown = null;
+  let zeroSince = 0;
+  const deadline = Date.now() + (PVP_TURN_SECONDS + 60) * 1000;
+  while (Date.now() < deadline) {
+    throwIfPausedByManager('входящий бой: ожидание конца хода');
+    const text = await getBodyText(page);
+    if (doneRe.test(text)) return 'done';
+    const shown = readTurnSecondsLeft(text);
+    if (shown === null) return 'notimer';
+    if (loggedLeft === null) {
+      console.log(`Нападение: до конца хода ${shown} с, хожу когда останется ${threshold} с.`);
+      loggedLeft = shown;
+      firstAt = Date.now();
+    }
+    // Страховка, если число на экране не тикает само: считаем и по часам от первого замера.
+    // Если число на экране выросло (начался новый ход после "Обновить") -- считаем от него заново.
+    if (prevShown !== null && shown > prevShown + 5) {
+      loggedLeft = shown;
+      firstAt = Date.now();
+    }
+    prevShown = shown;
+    const left = Math.min(shown, loggedLeft - Math.floor((Date.now() - firstAt) / 1000));
+    if (left <= threshold && shown > 0) return 'act';
+    // Таймер на экране дошёл до нуля, а страница не сменилась -- освежаем, чтобы увидеть новый ход.
+    if (shown <= 0) {
+      if (!zeroSince) zeroSince = Date.now();
+      if (Date.now() - zeroSince > 4000) {
+        await clickVisibleByRegex(page, /^Обновить/i);
+        zeroSince = 0;
+      }
+    }
+    await fixedPause(page, 1500);
+  }
+  return 'act';
+}
+
 async function runIncomingAttackPvpLoop(page, { openingItems = false } = {}) {
   if (openingItems) {
     await runPvpOpeningItems(page).catch((e) => {
@@ -4846,6 +4926,9 @@ async function runIncomingAttackPvpLoop(page, { openingItems = false } = {}) {
       console.log(`Нападение: свиток/отравление не вышли (${e.message}) -- продолжаю бой.`);
     });
   }
+  // Ход под конец таймера -- только в бою с живым игроком (openingItems). Бои с ботами на том же
+  // экране (Блейк и т.п.) идут по-старому, иначе фарм шёл бы вдвое дольше.
+  const hitNearTimerEnd = openingItems;
   // When defending against an incoming attack, the fight UI can offer "where to hit" and
   // "where to block". We do random actions on a slow timer to look human-like.
   const DONE_RE = /(Бой\s*завершен!|Вернуться|вернуться|Вы\s+погибли|Восстановите\s+здоровье)/i;
@@ -4861,6 +4944,11 @@ async function runIncomingAttackPvpLoop(page, { openingItems = false } = {}) {
     const text = await getBodyText(page);
     if (DONE_RE.test(text)) {
       return;
+    }
+    if (hitNearTimerEnd) {
+      const when = await waitTurnNearEnd(page, DONE_RE);
+      if (when === 'done') return;
+      if (when === 'notimer') console.log('Нападение: таймера хода на экране нет -- хожу сразу.');
     }
 
     // Prefer explicit block/hit controls if present.
@@ -4883,6 +4971,22 @@ async function runIncomingAttackPvpLoop(page, { openingItems = false } = {}) {
     // ходы не отправлялись и бой шёл по таймауту соперника).
     await pause(page, 200, 500);
     await clickByTexts(page, ['Бить', 'бить', 'Ударить', 'ударить'], 'Incoming attack: отправить ход').catch(() => {});
+
+    if (hitNearTimerEnd) {
+      // Ждём начала следующего хода: таймер снова большой (или бой кончился). Дальше цикл сам
+      // дождётся конца этого нового хода в waitTurnNearEnd.
+      const until = Date.now() + 150 * 1000;
+      while (Date.now() < until) {
+        throwIfPausedByManager('входящий бой: ожидание следующего хода');
+        await fixedPause(page, 2000);
+        const t = await getBodyText(page);
+        if (DONE_RE.test(t)) return;
+        const left = readTurnSecondsLeft(t);
+        if (left !== null && left > 30) break;
+        if (left !== null && left <= 0) await clickVisibleByRegex(page, /^Обновить/i);
+      }
+      continue;
+    }
 
     const waitSec = randInt(100, 115);
     console.log(`Incoming attack: next random turn in ${waitSec}s`);
@@ -7008,7 +7112,7 @@ async function runDemonHuntTask(page) {
 // странице персонажа есть другие похожие ссылки, отказ не в той строке отменит не то, что нужно.
 // Поэтому используем clickLinkNextToQuest (тот же приём, что и для "инфо" рядом с квестом), а не
 // простой clickByTexts по одному лишь слову "отказаться".
-const PLAYER_NICK = 'Tsunami';
+const PLAYER_NICK = PLAYER_NICK_CFG;
 
 async function runSchoolTempleQuest(page) {
   console.log('Квест (школа/казарма/храм): маршрут Амулет -> Дорожный крест -> Север x2 -> школа -> 3 боя -> отказ от задания на странице персонажа');
