@@ -848,6 +848,8 @@ async function loginIfNeeded(page) {
     viewport: null,
   });
   let page = context.pages()[0] || (await context.newPage());
+  // Паша 03.12.2026: окно бота открывается свёрнутым. Клики, таймеры и скриншоты в свёрнутом окне работают (проверено).
+  try { const cdp = await page.context().newCDPSession(page); const { windowId } = await cdp.send('Browser.getWindowForTarget'); await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } }); await cdp.detach(); } catch (e) { console.log('Не удалось свернуть окно:', e.message); }
   let tabRecreatedAt = 0; // когда в последний раз пересоздавали вкладку из-за зависания
   let gotoFails = 0; // подряд идущие зависания вкладки (см. обработку Cycle error ниже)
 
