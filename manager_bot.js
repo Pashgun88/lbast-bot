@@ -278,9 +278,62 @@ const KEYBOARD = {
     ['Запустить сейчас', 'Статус', 'Стоп'],
     ['Пауза', 'Продолжить'],
     ['Старт 6ч', 'Водка'],
+    ['AI__ Запуск', 'AI__ Пауза', 'AI__ Стоп'],
   ],
   resize_keyboard: true,
 };
+
+// Кнопки AI__ (Паша, 04.12.2026). AI__ - отдельный бот в C:lbast-botai_char со своими скриптами
+// запуска/остановки; Telegram опрашивает только этот менеджер, поэтому его кнопки живут здесь.
+// Пауза - файл pause.flag, драйвер сам перестаёт трогать игру (у флага срок 4 ч, см. ai_char/driver.js).
+const AI_CHAR_DIR = 'C:/lbast-bot/ai_char';
+const AI_CHAR_TASK = 'lbast-ai-char-keepalive';
+const AI_CHAR_PAUSE_FLAG = path.join(AI_CHAR_DIR, 'pause.flag');
+
+function aiCharPs(command) {
+  return new Promise((resolve) => {
+    execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command],
+      { cwd: AI_CHAR_DIR, timeout: 10 * 60 * 1000, windowsHide: true },
+      (err, stdout, stderr) => resolve({ err, out: String(stdout || '').trim(), errText: String(stderr || '').trim() }));
+  });
+}
+
+async function aiCharRunning() {
+  const r = await aiCharPs("@(Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object { $_.CommandLine -like '*driver.js*' }).Count");
+  return Number(r.out) > 0;
+}
+
+async function aiCharStart(chatId) {
+  const wasPaused = fs.existsSync(AI_CHAR_PAUSE_FLAG);
+  if (wasPaused) fs.rmSync(AI_CHAR_PAUSE_FLAG, { force: true });
+  if (await aiCharRunning()) {
+    await sendMessage(chatId, wasPaused ? 'AI__: пауза снята, продолжаю.' : 'AI__ уже работает.');
+    return;
+  }
+  const r = await aiCharPs(`& ./recon_start.ps1; Enable-ScheduledTask -TaskName '${AI_CHAR_TASK}' | Out-Null`);
+  const ok = await aiCharRunning();
+  await sendMessage(chatId, ok ? 'AI__ запущен, сторож включён.' : `AI__ не запустился.
+${(r.errText || r.out).slice(0, 1500)}`);
+}
+
+async function aiCharPause(chatId) {
+  if (!(await aiCharRunning())) {
+    await sendMessage(chatId, 'AI__ не запущен - ставить на паузу нечего.');
+    return;
+  }
+  fs.writeFileSync(AI_CHAR_PAUSE_FLAG, new Date().toISOString());
+  await sendMessage(chatId, 'AI__ на паузе: игру не трогает (не дольше 4 ч). Снять - «AI__ Запуск».');
+}
+
+async function aiCharStop(chatId) {
+  await sendMessage(chatId, 'AI__: останавливаю. Если идёт бой - дождусь его конца (до 6 мин).');
+  // Сначала сторож, иначе он поднимет драйвер обратно.
+  const r = await aiCharPs(`Disable-ScheduledTask -TaskName '${AI_CHAR_TASK}' | Out-Null; & ./recon_stop.ps1`);
+  fs.rmSync(AI_CHAR_PAUSE_FLAG, { force: true });
+  const still = await aiCharRunning();
+  await sendMessage(chatId, still ? `AI__ не остановился.
+${(r.errText || r.out).slice(0, 1500)}` : 'AI__ остановлен, сторож выключен.');
+}
 
 const ENABLE_PVP_ALERTS = true;
 
@@ -1278,6 +1331,11 @@ async function handleText(chatId, text) {
     await tryScheduleIfReady(chatId);
     return;
   }
+
+  if (trimmed === 'AI__ Запуск') { await aiCharStart(chatId); return; }
+  if (trimmed === 'AI__ Пауза') { await aiCharPause(chatId); return; }
+  // Стоп ждёт конца боя до 6 мин - не держим остальные кнопки.
+  if (trimmed === 'AI__ Стоп') { aiCharStop(chatId).catch((e) => sendMessage(chatId, 'AI__ Стоп: ошибка ' + e.message).catch(() => {})); return; }
 
   if (trimmed === 'Запустить сейчас') {
     await runSelectedScript('вручную');
