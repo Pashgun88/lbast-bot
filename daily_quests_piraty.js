@@ -4717,18 +4717,16 @@ async function clickRandomActionByRegex(page, regex, stepName) {
 }
 
 // Схема при нападении игрока (Паша, 30.10.2026): оповещение сразу (его шлёт
-// handleIncomingAttackIfAny), минуту не ходим, потом через "Инв." свиток мага и сразу зелье
-// отравления. Удачно ли сработало, игра пишет в лог боя:
+// handleIncomingAttackIfAny), сразу через "Инв." свиток мага и зелье отравления (с 06.12.2026
+// без минуты ожидания - Паша: "свиток и яды как успеваешь"). Удачно ли сработало, игра пишет в лог боя:
 //   "Tsunami использует древний свиток мага и восстанавливает ману на 30"
 //   "Tsunami использует эль отравления на Ericsson" / "Tsunami неудачно использует эль ..."
 // Неудачно -> пробуем ещё раз. Экран "Инв." в бою живьём ещё не разбирался, поэтому каждый
 // его экран пишется в лог (snapshotText) -- по первому живому нападению станет видно устройство.
-const PVP_OPENING_DELAY_MS = 60 * 1000;
-// 06.12.2026: минуту ждали от момента, когда бот заметил бой, а не от начала хода. Бой с CTAPu4OK
-// заметили на 32-й секунде, к предметам приступили на 116-й из 120 - яд ушёл в "Тайм удара истек",
-// а своего удара в том ходу не было вовсе. Теперь ждём по таймеру хода у кнопки "Обновить (N)":
-// предметы - когда до конца хода осталось 60 с, и не позже, чем за 20 с (дальше только удар).
-const PVP_ITEMS_AT_LEFT_S = 60;
+// Единственный ориентир по времени - таймер хода у кнопки "Обновить (N)" (Паша, 06.12.2026).
+// Бой с CTAPu4OK 06.12: после минуты ожидания к предметам приступили на 116-й секунде из 120,
+// яд ушёл в "Тайм удара истек", а своего удара в том ходу не было. Поэтому меньше чем за 20 с
+// до конца хода предмет не трогаем - сначала удар.
 const PVP_ITEMS_MIN_LEFT_S = 20;
 const PVP_OPENING_ITEMS = [
   // Паша: свиток не может не сработать -- применяем один раз без проверки. Неудача бывает только
@@ -4863,19 +4861,8 @@ async function useFightInventoryItem(page, item) {
 }
 
 async function runPvpOpeningItems(page) {
-  console.log(`Нападение: жду, пока до конца хода останется ${PVP_ITEMS_AT_LEFT_S} с (таймер у "Обновить"), потом свиток мага и отравление.`);
-  // Без читаемого таймера - прежние 60 с; 125 с - потолок, дольше хода ждать нечего.
-  for (let waited = 0; waited < 125 * 1000; waited += 3000) {
-    throwIfPausedByManager('входящий бой: ожидание перед свитком');
-    const text = await getBodyText(page);
-    if (/Бой\s*завершен|Вернуться/i.test(text)) return;
-    const left = readTurnSecondsLeft(text);
-    if (left !== null ? left <= PVP_ITEMS_AT_LEFT_S : waited >= PVP_OPENING_DELAY_MS) {
-      console.log(`Нападение: до конца хода ${left ?? '?'} с - применяю предметы.`);
-      break;
-    }
-    await fixedPause(page, 3000);
-  }
+  console.log('Нападение: сразу свиток мага и отравление.');
+  if (/Бой\s*завершен|Вернуться/i.test(await getBodyText(page))) return;
   // Страница боя сама не обновляется -- освежаем перед действиями, чтобы видеть свежий лог.
   await clickVisibleByRegex(page, /^Обновить/i);
   await pause(page, 700, 1200);
@@ -5080,7 +5067,7 @@ async function handleIncomingAttackIfAny(page, bodyText = null) {
   }
 
   // If the incoming attack leads to a PvP-like fight UI, do random block+hit turns.
-  // Перед первым ходом -- минута ожидания, свиток мага и отравление (см. runPvpOpeningItems).
+  // Перед первым ходом -- сразу свиток мага и отравление (см. runPvpOpeningItems).
   await runIncomingAttackPvpLoop(page, { openingItems: true }).catch((e) => { if (isScenarioPausedError(e)) throw e; });
 
   // After handling an incoming attack, immediately check HP and recover in the same cycle instead
