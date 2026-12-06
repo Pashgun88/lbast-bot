@@ -4724,6 +4724,12 @@ async function clickRandomActionByRegex(page, regex, stepName) {
 // Неудачно -> пробуем ещё раз. Экран "Инв." в бою живьём ещё не разбирался, поэтому каждый
 // его экран пишется в лог (snapshotText) -- по первому живому нападению станет видно устройство.
 const PVP_OPENING_DELAY_MS = 60 * 1000;
+// 06.12.2026: минуту ждали от момента, когда бот заметил бой, а не от начала хода. Бой с CTAPu4OK
+// заметили на 32-й секунде, к предметам приступили на 116-й из 120 - яд ушёл в "Тайм удара истек",
+// а своего удара в том ходу не было вовсе. Теперь ждём по таймеру хода у кнопки "Обновить (N)":
+// предметы - когда до конца хода осталось 60 с, и не позже, чем за 20 с (дальше только удар).
+const PVP_ITEMS_AT_LEFT_S = 60;
+const PVP_ITEMS_MIN_LEFT_S = 20;
 const PVP_OPENING_ITEMS = [
   // Паша: свиток не может не сработать -- применяем один раз без проверки. Неудача бывает только
   // у отравления, ему -- всего 2 попытки.
@@ -4806,11 +4812,17 @@ async function backToFightScreen(page, fightUrl, label) {
 async function useFightInventoryItem(page, item) {
   const label = `Нападение: ${item.label}`;
   const maxTries = item.tries || 1;
+  let lostClicks = 0; // клик, после которого в логе боя пусто, один раз не считаем попыткой
   for (let attempt = 1; attempt <= maxTries; attempt++) {
     throwIfPausedByManager('входящий бой: предмет из инвентаря');
     const fightUrl = page.url();
     const beforeText = await getBodyText(page);
     if (/Бой\s*завершен/i.test(beforeText)) return;
+    const leftNow = readTurnSecondsLeft(beforeText);
+    if (leftNow !== null && leftNow < PVP_ITEMS_MIN_LEFT_S) {
+      console.log(`${label}: до конца хода ${leftNow} с - не успею, пропускаю (сначала удар).`);
+      return;
+    }
     const nick = getFightSelfNick(beforeText);
     const before = countItemUseLines(beforeText, nick, item.re);
 
@@ -4845,16 +4857,24 @@ async function useFightInventoryItem(page, item) {
       continue;
     }
     console.log(`${label}: в логе боя нет строки о применении (попытка ${attempt}/${maxTries}).`);
+    if (lostClicks++ < 1) attempt--;
   }
   console.log(`${label}: за ${maxTries} попытки удачно не вышло -- дальше бой без него.`);
 }
 
 async function runPvpOpeningItems(page) {
-  console.log(`Нападение: жду ${PVP_OPENING_DELAY_MS / 1000} с без хода, потом свиток мага и отравление.`);
-  for (let waited = 0; waited < PVP_OPENING_DELAY_MS; waited += 5000) {
+  console.log(`Нападение: жду, пока до конца хода останется ${PVP_ITEMS_AT_LEFT_S} с (таймер у "Обновить"), потом свиток мага и отравление.`);
+  // Без читаемого таймера - прежние 60 с; 125 с - потолок, дольше хода ждать нечего.
+  for (let waited = 0; waited < 125 * 1000; waited += 3000) {
     throwIfPausedByManager('входящий бой: ожидание перед свитком');
-    await fixedPause(page, Math.min(5000, PVP_OPENING_DELAY_MS - waited));
-    if (/Бой\s*завершен|Вернуться/i.test(await getBodyText(page))) return;
+    const text = await getBodyText(page);
+    if (/Бой\s*завершен|Вернуться/i.test(text)) return;
+    const left = readTurnSecondsLeft(text);
+    if (left !== null ? left <= PVP_ITEMS_AT_LEFT_S : waited >= PVP_OPENING_DELAY_MS) {
+      console.log(`Нападение: до конца хода ${left ?? '?'} с - применяю предметы.`);
+      break;
+    }
+    await fixedPause(page, 3000);
   }
   // Страница боя сама не обновляется -- освежаем перед действиями, чтобы видеть свежий лог.
   await clickVisibleByRegex(page, /^Обновить/i);
